@@ -19,10 +19,10 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Tests.Benchmark" Version="11.0.254" />
-        <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1279" />
+        <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1280" />
         <PackageReference Include="Soenneker.Utils.Test" Version="11.0.348" />
         <PackageReference Include="Soenneker.Tests.HostedUnit" Version="11.0.394" />
-        <PackageReference Include="TUnit" Version="1.88.3" />
+        <PackageReference Include="TUnit" Version="1.90.0" />
     </ItemGroup>
 
     <ItemGroup>
