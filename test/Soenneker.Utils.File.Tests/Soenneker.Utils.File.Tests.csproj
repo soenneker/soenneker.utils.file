@@ -18,11 +18,11 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Tests.Benchmark" Version="11.0.256" />
-        <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1280" />
-        <PackageReference Include="Soenneker.Utils.Test" Version="11.0.348" />
-        <PackageReference Include="Soenneker.Tests.HostedUnit" Version="11.0.397" />
-        <PackageReference Include="TUnit" Version="1.90.0" />
+        <PackageReference Include="Soenneker.Tests.Benchmark" Version="11.0.258" />
+        <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1282" />
+        <PackageReference Include="Soenneker.Utils.Test" Version="11.0.349" />
+        <PackageReference Include="Soenneker.Tests.HostedUnit" Version="11.0.401" />
+        <PackageReference Include="TUnit" Version="1.90.1" />
     </ItemGroup>
 
     <ItemGroup>
