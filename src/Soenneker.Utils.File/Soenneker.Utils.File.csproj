@@ -43,8 +43,8 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Extensions.Stream" Version="11.0.192" />
-        <PackageReference Include="Soenneker.Utils.ExecutionContexts" Version="11.0.56" />
-        <PackageReference Include="Soenneker.Utils.MemoryStream" Version="11.0.1650" />
+        <PackageReference Include="Soenneker.Extensions.Stream" Version="11.0.193" />
+        <PackageReference Include="Soenneker.Utils.ExecutionContexts" Version="11.0.57" />
+        <PackageReference Include="Soenneker.Utils.MemoryStream" Version="11.0.1651" />
     </ItemGroup>
 </Project>
