@@ -21,7 +21,7 @@
         <PackageReference Include="Soenneker.Tests.Benchmark" Version="11.0.284" />
         <PackageReference Include="Soenneker.Utils.Path" Version="11.0.1299" />
         <PackageReference Include="Soenneker.Utils.Test" Version="11.0.351" />
-        <PackageReference Include="Soenneker.Tests.HostedUnit" Version="11.0.437" />
+        <PackageReference Include="Soenneker.Tests.HostedUnit" Version="11.0.439" />
         <PackageReference Include="TUnit" Version="1.91.0" />
     </ItemGroup>
 
