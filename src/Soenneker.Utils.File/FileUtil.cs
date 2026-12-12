@@ -621,6 +621,34 @@ public sealed class FileUtil : IFileUtil
         }
     }
 
+    private static string RenamedPath(string path, ReadOnlySpan<char> oldValue, ReadOnlySpan<char> newValue)
+    {
+        ReadOnlySpan<char> name = Path.GetFileName(path.AsSpan());
+        int length = checked(name.Length + name.Count(oldValue) * (newValue.Length - oldValue.Length));
+        char[]? rented = null;
+        Span<char> destination = length <= 256 ? stackalloc char[length] : (rented = ArrayPool<char>.Shared.Rent(length));
+        try
+        {
+            int written = 0;
+            int index;
+            while ((index = name.IndexOf(oldValue)) >= 0)
+            {
+                name[..index].CopyTo(destination[written..]);
+                written += index;
+                newValue.CopyTo(destination[written..]);
+                written += newValue.Length;
+                name = name[(index + oldValue.Length)..];
+            }
+            name.CopyTo(destination[written..]);
+            return Path.Join(Path.GetDirectoryName(path.AsSpan()), destination[..length]);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<char>.Shared.Return(rented);
+        }
+    }
+
     public ValueTask RenameAllInDirectoryRecursively(string directory, string oldValue, string newValue, bool log = true, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(oldValue))
@@ -641,8 +669,7 @@ public sealed class FileUtil : IFileUtil
                 if (!fileName.Contains(oldVal.AsSpan(), StringComparison.Ordinal))
                     continue;
 
-                string newFileName = fileName.ToString().Replace(oldVal, newVal, StringComparison.Ordinal);
-                string dest = Path.Join(Path.GetDirectoryName(file.AsSpan()), newFileName.AsSpan());
+                string dest = RenamedPath(file, oldVal, newVal);
 
                 System.IO.File.Move(file, dest, overwrite: false);
             }
@@ -662,8 +689,7 @@ public sealed class FileUtil : IFileUtil
             {
                 token.ThrowIfCancellationRequested();
 
-                string newName = Path.GetFileName(subdir).Replace(oldVal, newVal, StringComparison.Ordinal);
-                string dest = Path.Join(Path.GetDirectoryName(subdir.AsSpan()), newName.AsSpan());
+                string dest = RenamedPath(subdir, oldVal, newVal);
 
                 Directory.Move(subdir, dest);
             }
