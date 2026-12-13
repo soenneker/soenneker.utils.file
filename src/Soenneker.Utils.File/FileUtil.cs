@@ -600,8 +600,7 @@ public sealed class FileUtil : IFileUtil
                                               FileAttributes attrs = entry.Attributes;
                                               FileAttributes updated = attrs & ~(FileAttributes.ReadOnly | FileAttributes.Archive);
 
-                                              if (updated != attrs)
-                                                  System.IO.File.SetAttributes(entry.Path, updated);
+                                              System.IO.File.SetAttributes(entry.Path, updated);
                                           }
                                       }, (directory, cancellationToken), cancellationToken)
                                       .NoSync();
@@ -661,28 +660,27 @@ public sealed class FileUtil : IFileUtil
         {
             (string dir, string oldVal, string newVal, CancellationToken token) = ((string Directory, string OldValue, string NewValue, CancellationToken Token))s;
 
-            foreach (string file in Directory.EnumerateFiles(dir, "*", _recursiveEnumerationOptions))
+            // Filter names before materializing paths and collect matching directories in the same pass.
+            var matches = new FileSystemEnumerable<(string Path, bool IsDirectory)>(dir,
+                static (ref FileSystemEntry entry) => (entry.ToSpecifiedFullPath(), entry.IsDirectory), _recursiveEnumerationOptions)
             {
-                token.ThrowIfCancellationRequested();
+                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    return entry.FileName.Contains(oldVal.AsSpan(), StringComparison.Ordinal);
+                }
+            };
 
-                ReadOnlySpan<char> fileName = Path.GetFileName(file.AsSpan());
-                if (!fileName.Contains(oldVal.AsSpan(), StringComparison.Ordinal))
-                    continue;
-
-                string dest = RenamedPath(file, oldVal, newVal);
-
-                System.IO.File.Move(file, dest, overwrite: false);
-            }
-
-            // Only matching directories need storage and sorting. Unmatched ancestors
-            // remain in place, so descendant-before-ancestor ordering is unchanged.
             var directories = new List<string>();
-            foreach (string subdir in Directory.EnumerateDirectories(dir, "*", _recursiveEnumerationOptions))
+            foreach (var entry in matches)
             {
-                token.ThrowIfCancellationRequested();
-                if (Path.GetFileName(subdir.AsSpan()).Contains(oldVal.AsSpan(), StringComparison.Ordinal))
-                    directories.Add(subdir);
+                if (entry.IsDirectory)
+                    directories.Add(entry.Path);
+                else
+                    System.IO.File.Move(entry.Path, RenamedPath(entry.Path, oldVal, newVal), overwrite: false);
             }
+
+            // Rename descendants before their ancestors.
             directories.Sort(static (a, b) => b.Length.CompareTo(a.Length));
 
             foreach (string subdir in directories)
