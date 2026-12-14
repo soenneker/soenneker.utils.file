@@ -464,21 +464,24 @@ public sealed class FileUtil : IFileUtil
         if (log && _logger.IsEnabled(LogLevel.Debug))
             _logger.LogDebug("{name} {source} -> {dest}", nameof(CopyRecursively), sourceDir, destinationDir);
 
-        IEnumerable<string> files = Directory.EnumerateFiles(sourceDir, "*", _recursiveEnumerationOptions);
+        var files = new FileSystemEnumerable<(string Source, string Target)>(sourceDir, (ref FileSystemEntry entry) =>
+        {
+            string source = entry.ToFullPath();
+            int offset = entry.RootDirectory.Length;
+            if (!Path.EndsInDirectorySeparator(entry.RootDirectory))
+                offset++;
+
+            return (source, Path.Join(destinationDir, source.AsSpan(offset)));
+        }, _recursiveEnumerationOptions)
+        {
+            ShouldIncludePredicate = static (ref FileSystemEntry entry) => !entry.IsDirectory
+        };
 
         int dop = await ExecutionContextUtil.RunInlineOrOffload(static state => GetCopyDegreeOfParallelism(state.Source, state.Destination),
             (Source: sourceDir, Destination: destinationDir), ct).NoSync();
 
-        await Parallel.ForEachAsync(files, new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = ct }, async (file, token) =>
-                      {
-                          string rel = Path.GetRelativePath(sourceDir, file);
-                          string destFile = Path.Combine(destinationDir, rel);
-
-                          // Copy creates the parent. Avoid a duplicate CreateDirectory
-                          // call and parent-path allocation for every file.
-                          await Copy(file, destFile, log: false, token)
-                              .NoSync();
-                      })
+        await Parallel.ForEachAsync(files, new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = ct },
+                          (file, token) => Copy(file.Source, file.Target, log: false, token))
                       .NoSync();
     }
 
