@@ -35,6 +35,47 @@ public class FileUtilTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask BlockBoundariesPreserveCrLfAndLongLines(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string text = new string('x', 16383) + "\r\n\r  Alpha  \nalpha\r\n" + new string('y', 70000) + "\n\nlast";
+            await System.IO.File.WriteAllTextAsync(path, text, cancellationToken);
+            string[] expected = System.IO.File.ReadAllLines(path);
+            List<string> lines = await _fileUtil.ReadAsLines(path, cancellationToken: cancellationToken);
+            lines.Should().Equal(expected);
+
+            HashSet<string> unique = await _fileUtil.ReadToHashSet(path, StringComparer.OrdinalIgnoreCase, cancellationToken: cancellationToken);
+            unique.Should().BeEquivalentTo(new[] { expected[0], "Alpha", expected[4], "last" });
+
+            HashSet<string> raw = await _fileUtil.ReadToHashSet(path, trim: false, ignoreEmpty: false, cancellationToken: cancellationToken);
+            raw.SetEquals(expected).Should().BeTrue();
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
+    public async ValueTask AtomicTextUsesBomlessUtf8AcrossBufferBoundaries(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string text = new string('a', 65535) + "\U0001F680\uD800";
+            await _fileUtil.WriteAtomically(path, text, cancellationToken: cancellationToken);
+            byte[] actual = await System.IO.File.ReadAllBytesAsync(path, cancellationToken);
+            actual.AsSpan().SequenceEqual(System.Text.Encoding.UTF8.GetBytes(text)).Should().BeTrue();
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
     public async ValueTask ReadFile_ShouldReturnFileContent(CancellationToken cancellationToken)
     {
         string path = await Setup(cancellationToken);

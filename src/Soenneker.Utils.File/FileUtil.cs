@@ -49,6 +49,15 @@ public sealed class FileUtil : IFileUtil
         Options = FileOptions.Asynchronous | FileOptions.SequentialScan
     };
 
+    private static readonly FileStreamOptions _directAtomicWriteOptions = new()
+    {
+        Mode = FileMode.CreateNew,
+        Access = FileAccess.Write,
+        Share = FileShare.None,
+        BufferSize = 1,
+        Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+    };
+
     private static readonly FileStreamOptions _openReadOptions = new()
     {
         Mode = FileMode.Open,
@@ -70,6 +79,9 @@ public sealed class FileUtil : IFileUtil
     // Predictable UTF-8 without BOM; also avoids repeatedly touching Encoding.UTF8 (minor).
     private static readonly Encoding _utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false);
 
+    private static readonly Action<ILogger, string, string, Exception?> _logOperation =
+        LoggerMessage.Define<string, string>(LogLevel.Debug, default, "{name} for {path}", new LogDefineOptions { SkipEnabledCheck = true });
+
     private readonly ILogger<FileUtil> _logger;
     private readonly IMemoryStreamUtil _memoryStreamUtil;
 
@@ -82,7 +94,7 @@ public sealed class FileUtil : IFileUtil
     public Task<string> Read(string path, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(Read), path);
+            _logOperation(_logger, nameof(Read), path, null);
 
         return System.IO.File.ReadAllTextAsync(path, cancellationToken);
     }
@@ -100,7 +112,7 @@ public sealed class FileUtil : IFileUtil
         }
         catch (Exception e)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Warning))
                 _logger.LogWarning(e, "Could not read file {path}", path);
 
             return null;
@@ -110,7 +122,7 @@ public sealed class FileUtil : IFileUtil
     public async ValueTask<List<string>> ReadAsLines(string path, bool log = true, CancellationToken ct = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(ReadAsLines), path);
+            _logOperation(_logger, nameof(ReadAsLines), path, null);
 
         // Keep the text buffers below the LOH threshold. The previous 128 KB buffer
         // caused both the byte and char buffers to be allocated on the LOH.
@@ -118,19 +130,16 @@ public sealed class FileUtil : IFileUtil
                                                                                    .NoSync();
 
         using StreamReader reader = setup.Reader;
-        int capacity = GetInitialLineCapacity(setup.ByteLength, 48);
-        var lines = new List<string>(capacity);
+        var lines = new List<string>();
 
-        while (await reader.ReadLineAsync(ct) is { } line)
-            lines.Add(line);
-
+        await ReadLines(reader, setup.ByteLength, lines, null, false, false, ct).NoSync();
         return lines;
     }
 
     public Task<byte[]> ReadToBytes(string path, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(ReadToBytes), path);
+            _logOperation(_logger, nameof(ReadToBytes), path, null);
 
         return System.IO.File.ReadAllBytesAsync(path, cancellationToken);
     }
@@ -138,7 +147,7 @@ public sealed class FileUtil : IFileUtil
     public async ValueTask<System.IO.MemoryStream> ReadToMemoryStream(string path, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(ReadToMemoryStream), path);
+            _logOperation(_logger, nameof(ReadToMemoryStream), path, null);
 
         (FileStream Stream, long Length) setup = await ExecutionContextUtil.RunInlineOrOffload(static filePath => OpenReadWithLength(filePath), path,
                                                           cancellationToken)
@@ -177,7 +186,7 @@ public sealed class FileUtil : IFileUtil
     public Task Write(string path, string content, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(Write), path);
+            _logOperation(_logger, nameof(Write), path, null);
 
         return System.IO.File.WriteAllTextAsync(path, content, _utf8NoBom, cancellationToken);
     }
@@ -185,7 +194,7 @@ public sealed class FileUtil : IFileUtil
     public async ValueTask Write(string path, Stream source, bool log = true, CancellationToken ct = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(Write), path);
+            _logOperation(_logger, nameof(Write), path, null);
 
         FileStream dest = await ExecutionContextUtil.RunInlineOrOffload(static state =>
         {
@@ -219,7 +228,7 @@ public sealed class FileUtil : IFileUtil
     public Task Write(string path, byte[] bytes, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(Write), path);
+            _logOperation(_logger, nameof(Write), path, null);
 
         return System.IO.File.WriteAllBytesAsync(path, bytes, cancellationToken);
     }
@@ -238,11 +247,32 @@ public sealed class FileUtil : IFileUtil
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(content);
 
-        return WriteAtomicallyCore(path, content, static async (stream, text, ct) =>
+        return WriteAtomicallyCore(path, content, WriteUtf8, log, cancellationToken, _directAtomicWriteOptions);
+    }
+
+    private static async ValueTask WriteUtf8(Stream stream, string text, CancellationToken cancellationToken)
+    {
+        if (text.Length == 0)
+            return;
+
+        // Encode complete scalars into a bounded buffer, including replacement characters
+        // for malformed UTF-16. Utf8.FromUtf16 leaves a partial scalar for the next chunk.
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(_utf8NoBom.GetMaxByteCount(Math.Min(_textBufferSize, text.Length)));
+        try
         {
-            await using var writer = new StreamWriter(stream, _utf8NoBom, _textBufferSize, leaveOpen: true);
-            await writer.WriteAsync(text.AsMemory(), ct).NoSync();
-        }, log, cancellationToken);
+            int offset = 0;
+            while (offset < text.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                System.Text.Unicode.Utf8.FromUtf16(text.AsSpan(offset), buffer, out int consumed, out int written);
+                await stream.WriteAsync(buffer.AsMemory(0, written), cancellationToken).NoSync();
+                offset += consumed;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public ValueTask WriteAtomically(string path, byte[] bytes, bool log = true, CancellationToken cancellationToken = default)
@@ -250,28 +280,30 @@ public sealed class FileUtil : IFileUtil
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(bytes);
 
-        return WriteAtomicallyCore(path, bytes, static (stream, data, ct) => stream.WriteAsync(data, ct), log, cancellationToken);
+        return WriteAtomicallyCore(path, bytes, static (stream, data, ct) =>
+            data.Length == 0 ? ValueTask.CompletedTask : stream.WriteAsync(data, ct), log, cancellationToken, _directAtomicWriteOptions);
     }
 
     private async ValueTask WriteAtomicallyCore<TState>(string path, TState state, Func<Stream, TState, CancellationToken, ValueTask> writer, bool log,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, FileStreamOptions? options = null)
     {
         string fullPath = Path.GetFullPath(path);
         string directory = Path.GetDirectoryName(fullPath)!;
         string temporaryPath = GetTemporarySiblingPath(fullPath);
 
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(WriteAtomically), fullPath);
+            _logOperation(_logger, nameof(WriteAtomically), fullPath, null);
 
         bool committed = false;
         try
         {
             FileStream stream = await ExecutionContextUtil.RunInlineOrOffload(static state =>
             {
-                Directory.CreateDirectory(state.Directory);
+                if (!Directory.Exists(state.Directory))
+                    Directory.CreateDirectory(state.Directory);
 
-                return new FileStream(state.TemporaryPath, _atomicWriteOptions);
-            }, (Directory: directory, TemporaryPath: temporaryPath), cancellationToken).NoSync();
+                return new FileStream(state.TemporaryPath, state.Options);
+            }, (Directory: directory, TemporaryPath: temporaryPath, Options: options ?? _atomicWriteOptions), cancellationToken).NoSync();
 
             await using (stream)
             {
@@ -315,7 +347,7 @@ public sealed class FileUtil : IFileUtil
     public Task WriteAllLines(string path, IEnumerable<string> lines, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(WriteAllLines), path);
+            _logOperation(_logger, nameof(WriteAllLines), path, null);
 
         return System.IO.File.WriteAllLinesAsync(path, lines, _utf8NoBom, cancellationToken);
     }
@@ -323,7 +355,7 @@ public sealed class FileUtil : IFileUtil
     public Task Append(string path, string content, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(Append), path);
+            _logOperation(_logger, nameof(Append), path, null);
 
         return System.IO.File.AppendAllTextAsync(path, content, _utf8NoBom, cancellationToken);
     }
@@ -331,7 +363,7 @@ public sealed class FileUtil : IFileUtil
     public Task Append(string path, IEnumerable<string> lines, bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(Append), path);
+            _logOperation(_logger, nameof(Append), path, null);
 
         return System.IO.File.AppendAllLinesAsync(path, lines, _utf8NoBom, cancellationToken);
     }
@@ -530,7 +562,7 @@ public sealed class FileUtil : IFileUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(ex, "Exception deleting {path}", path);
 
             return false;
@@ -571,7 +603,7 @@ public sealed class FileUtil : IFileUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(ex, "Exception deleting all files in {directory}", directory);
 
             return false;
@@ -616,7 +648,7 @@ public sealed class FileUtil : IFileUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(ex, "Exception removing readonly/archive attributes in {directory}", directory);
 
             return false;
@@ -721,7 +753,7 @@ public sealed class FileUtil : IFileUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(ex, "Exception deleting {path}", path);
 
             return false;
@@ -732,7 +764,7 @@ public sealed class FileUtil : IFileUtil
         bool log = true, CancellationToken cancellationToken = default)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(ReadToHashSet), path);
+            _logOperation(_logger, nameof(ReadToHashSet), path, null);
 
         comparer ??= StringComparer.Ordinal;
         (StreamReader Reader, long ByteLength) setup = await ExecutionContextUtil.RunInlineOrOffload(static filePath => OpenTextReader(filePath), path,
@@ -740,22 +772,106 @@ public sealed class FileUtil : IFileUtil
                                                            .NoSync();
 
         using StreamReader reader = setup.Reader;
-        int capacity = GetInitialLineCapacity(setup.ByteLength, 32);
-        var set = new HashSet<string>(capacity, comparer);
+        var set = new HashSet<string>(comparer);
 
-        while (await reader.ReadLineAsync(cancellationToken)
-                           .NoSync() is { } line)
+        await ReadLines(reader, setup.ByteLength, null, set, trim, ignoreEmpty, cancellationToken).NoSync();
+        return set;
+    }
+
+    private static async ValueTask ReadLines(StreamReader reader, long length, List<string>? lines, HashSet<string>? set,
+        bool trim, bool ignoreEmpty, CancellationToken cancellationToken)
+    {
+        char[] buffer = ArrayPool<char>.Shared.Rent((int)Math.Clamp(length, 128, _textBufferSize));
+        try
         {
-            if (trim)
-                line = line.Trim();
+            // Keep an unfinished line at the front. Search only newly decoded characters.
+            int pending = 0;
+            bool firstBlock = true;
+            bool skipLineFeed = false;
+            while (true)
+            {
+                int read = await reader.ReadAsync(buffer.AsMemory(pending), cancellationToken).NoSync();
+                if (read == 0)
+                {
+                    if (pending != 0)
+                        AddLine(buffer.AsSpan(0, pending), lines, set, trim, ignoreEmpty);
+                    return;
+                }
 
-            if (ignoreEmpty && line.Length == 0)
-                continue;
+                int end = pending + read;
+                int start = skipLineFeed && buffer[0] == '\n' ? 1 : 0;
+                int search = Math.Max(start, pending);
+                int sampled = 0;
+                skipLineFeed = false;
+                while (search < end)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int offset = buffer.AsSpan(search, end - search).IndexOfAny('\r', '\n');
+                    if (offset < 0)
+                        break;
 
-            set.Add(line);
+                    int separator = search + offset;
+                    AddLine(buffer.AsSpan(start, separator - start), lines, set, trim, ignoreEmpty);
+                    start = separator + 1;
+                    // Estimate capacity from actual line density. Repeated set entries and
+                    // long single lines should not reserve thousands of unused slots.
+                    if (firstBlock && ++sampled == 32)
+                    {
+                        int capacity = (int)Math.Min(length / Math.Max(1, start / sampled), _maxInitialLineCapacity);
+                        lines?.EnsureCapacity(capacity);
+                        if (set is { Count: >= 24 })
+                            set.EnsureCapacity(capacity);
+                    }
+
+                    if (buffer[separator] == '\r')
+                    {
+                        if (start == end)
+                            skipLineFeed = true;
+                        else if (buffer[start] == '\n')
+                            start++;
+                    }
+
+                    search = start;
+                }
+
+                firstBlock = false;
+                pending = end - start;
+                if (pending == buffer.Length)
+                {
+                    char[] larger = ArrayPool<char>.Shared.Rent(checked(pending + 1));
+                    buffer.CopyTo(larger, 0);
+                    ArrayPool<char>.Shared.Return(buffer);
+                    buffer = larger;
+                }
+                else if (pending > 0 && start > 0)
+                {
+                    buffer.AsSpan(start, pending).CopyTo(buffer);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer);
+        }
+    }
+
+    private static void AddLine(ReadOnlySpan<char> line, List<string>? lines, HashSet<string>? set, bool trim, bool ignoreEmpty)
+    {
+        if (lines is not null)
+        {
+            lines.Add(line.ToString());
+            return;
         }
 
-        return set;
+        if (trim)
+            line = line.Trim();
+        if (ignoreEmpty && line.IsEmpty)
+            return;
+
+        if (set!.TryGetAlternateLookup(out HashSet<string>.AlternateLookup<ReadOnlySpan<char>> lookup))
+            lookup.Add(line);
+        else
+            set.Add(line.ToString());
     }
 
     public ValueTask<DirectoryInfo> CreateDirectory(string path, CancellationToken ct = default) =>
@@ -775,7 +891,7 @@ public sealed class FileUtil : IFileUtil
         }
         catch (Exception ex)
         {
-            if (log)
+            if (log && _logger.IsEnabled(LogLevel.Warning))
                 _logger.LogWarning(ex, "Could not read file {path} to HashSet", path);
 
             return null;
@@ -839,9 +955,11 @@ public sealed class FileUtil : IFileUtil
 
             try
             {
-                // DirectoryInfo enumeration initializes FileInfo from enumeration metadata,
-                // avoiding a separate path normalization and later metadata lookup per file.
-                foreach (FileInfo file in new DirectoryInfo(dir).EnumerateFiles("*", _recursiveEnumerationOptions))
+                var files = new FileSystemEnumerable<FileInfo>(dir, static (ref entry) => (FileInfo)entry.ToFileSystemInfo(), _recursiveEnumerationOptions)
+                {
+                    ShouldIncludePredicate = static (ref entry) => !entry.IsDirectory
+                };
+                foreach (FileInfo file in files)
                 {
                     token.ThrowIfCancellationRequested();
                     list.Add(file);
@@ -859,7 +977,7 @@ public sealed class FileUtil : IFileUtil
     public FileStream OpenRead(string path, bool log = true)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(OpenRead), path);
+            _logOperation(_logger, nameof(OpenRead), path, null);
 
         return new FileStream(path, _openReadOptions);
     }
@@ -867,7 +985,7 @@ public sealed class FileUtil : IFileUtil
     public FileStream OpenWrite(string path, bool log = true)
     {
         if (log && _logger.IsEnabled(LogLevel.Debug))
-            _logger.LogDebug("{name} for {path}", nameof(OpenWrite), path);
+            _logOperation(_logger, nameof(OpenWrite), path, null);
 
         string? dir = Path.GetDirectoryName(path);
 
@@ -883,8 +1001,10 @@ public sealed class FileUtil : IFileUtil
 
         try
         {
-            var reader = new StreamReader(stream, _utf8NoBom, detectEncodingFromByteOrderMarks: true, bufferSize: _textBufferSize, leaveOpen: false);
-            return (reader, stream.Length);
+            long length = stream.Length;
+            int size = (int)Math.Clamp(length, 128, _textBufferSize);
+            var reader = new StreamReader(stream, _utf8NoBom, detectEncodingFromByteOrderMarks: true, bufferSize: size, leaveOpen: false);
+            return (reader, length);
         }
         catch
         {
@@ -908,16 +1028,6 @@ public sealed class FileUtil : IFileUtil
             stream.Dispose();
             throw;
         }
-    }
-
-    private static int GetInitialLineCapacity(long byteLength, int estimatedBytesPerLine)
-    {
-        if (byteLength <= 0)
-            return 0;
-
-        // A bounded hint avoids repeated growth for normal text files without
-        // reserving hundreds of MB for a large file containing very few lines.
-        return (int)Math.Min(_maxInitialLineCapacity, (byteLength / estimatedBytesPerLine) + 1);
     }
 
     private static string GetTemporarySiblingPath(string fullPath)
