@@ -11,6 +11,7 @@ using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.IO;
 using System.IO.Enumeration;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -124,15 +125,13 @@ public sealed class FileUtil : IFileUtil
         if (log && _logger.IsEnabled(LogLevel.Debug))
             _logOperation(_logger, nameof(ReadAsLines), path, null);
 
-        // Keep the text buffers below the LOH threshold. The previous 128 KB buffer
-        // caused both the byte and char buffers to be allocated on the LOH.
-        (StreamReader Reader, long ByteLength) setup = await ExecutionContextUtil.RunInlineOrOffload(static filePath => OpenTextReader(filePath), path, ct)
+        (FileStream Stream, long ByteLength) setup = await ExecutionContextUtil.RunInlineOrOffload(static filePath => OpenReadWithLength(filePath), path, ct)
                                                                                    .NoSync();
 
-        using StreamReader reader = setup.Reader;
+        using FileStream stream = setup.Stream;
         var lines = new List<string>();
 
-        await ReadLines(reader, setup.ByteLength, lines, null, false, false, ct).NoSync();
+        await ReadLines(stream, setup.ByteLength, lines, null, false, false, ct).NoSync();
         return lines;
     }
 
@@ -767,40 +766,82 @@ public sealed class FileUtil : IFileUtil
             _logOperation(_logger, nameof(ReadToHashSet), path, null);
 
         comparer ??= StringComparer.Ordinal;
-        (StreamReader Reader, long ByteLength) setup = await ExecutionContextUtil.RunInlineOrOffload(static filePath => OpenTextReader(filePath), path,
+        (FileStream Stream, long ByteLength) setup = await ExecutionContextUtil.RunInlineOrOffload(static filePath => OpenReadWithLength(filePath), path,
                                                                cancellationToken)
                                                            .NoSync();
 
-        using StreamReader reader = setup.Reader;
+        using FileStream stream = setup.Stream;
         var set = new HashSet<string>(comparer);
 
-        await ReadLines(reader, setup.ByteLength, null, set, trim, ignoreEmpty, cancellationToken).NoSync();
+        await ReadLines(stream, setup.ByteLength, null, set, trim, ignoreEmpty, cancellationToken).NoSync();
         return set;
     }
 
-    private static async ValueTask ReadLines(StreamReader reader, long length, List<string>? lines, HashSet<string>? set,
+    private static async ValueTask ReadLines(FileStream stream, long length, List<string>? lines, HashSet<string>? set,
         bool trim, bool ignoreEmpty, CancellationToken cancellationToken)
     {
-        char[] buffer = ArrayPool<char>.Shared.Rent((int)Math.Clamp(length, 128, _textBufferSize));
+        int blockSize = (int)Math.Clamp(length, 128, _textBufferSize);
+        byte[] bytes = ArrayPool<byte>.Shared.Rent(blockSize);
+        char[] buffer = ArrayPool<char>.Shared.Rent(blockSize + 1);
+        StreamReader? reader = null;
         try
         {
+            HashSet<string>.AlternateLookup<ReadOnlySpan<char>> lookup = default;
+            set?.TryGetAlternateLookup(out lookup);
+            Decoder decoder = _utf8NoBom.GetDecoder();
+
             // Keep an unfinished line at the front. Search only newly decoded characters.
             int pending = 0;
             bool firstBlock = true;
             bool skipLineFeed = false;
             while (true)
             {
-                int read = await reader.ReadAsync(buffer.AsMemory(pending), cancellationToken).NoSync();
+                int read;
+                if (reader is null)
+                {
+                    int size = await stream.ReadAsync(bytes.AsMemory(0, blockSize), cancellationToken).NoSync();
+
+                    // Preserve StreamReader's BOM detection, including UTF-16 and UTF-32.
+                    int skip = firstBlock && bytes.AsSpan(0, size).StartsWith(Encoding.UTF8.Preamble) ? 3 : 0;
+                    if (firstBlock && size > 0 && skip == 0 && bytes[0] is (0x00 or 0xFF or 0xFE or 0xEF))
+                    {
+                        stream.Position = 0;
+                        reader = new StreamReader(stream, _utf8NoBom, detectEncodingFromByteOrderMarks: true, bufferSize: blockSize, leaveOpen: true);
+                        continue;
+                    }
+
+                    read = decoder.GetChars(bytes.AsSpan(skip, size - skip), buffer.AsSpan(pending), flush: size == 0);
+                    if (size != 0 && read == 0)
+                    {
+                        firstBlock = false;
+                        continue;
+                    }
+                }
+                else
+                {
+                    read = await reader.ReadAsync(buffer.AsMemory(pending), cancellationToken).NoSync();
+                }
+
                 if (read == 0)
                 {
                     if (pending != 0)
-                        AddLine(buffer.AsSpan(0, pending), lines, set, trim, ignoreEmpty);
+                        AddLine(buffer.AsSpan(0, pending), lines, set, lookup, trim, ignoreEmpty);
                     return;
                 }
 
                 int end = pending + read;
                 int start = skipLineFeed && buffer[0] == '\n' ? 1 : 0;
                 int search = Math.Max(start, pending);
+                if (pending < read && end - start >= 64 && (lines is not null || lookup.Set is not null))
+                {
+                    int consumed = AddRepeatedLines(buffer.AsSpan(start, end - start), lines, lookup, trim, ignoreEmpty);
+                    if (consumed != 0)
+                    {
+                        start += consumed;
+                        search = start;
+                    }
+                }
+
                 int sampled = 0;
                 skipLineFeed = false;
                 while (search < end)
@@ -811,7 +852,7 @@ public sealed class FileUtil : IFileUtil
                         break;
 
                     int separator = search + offset;
-                    AddLine(buffer.AsSpan(start, separator - start), lines, set, trim, ignoreEmpty);
+                    AddLine(buffer.AsSpan(start, separator - start), lines, set, lookup, trim, ignoreEmpty);
                     start = separator + 1;
                     // Estimate capacity from actual line density. Repeated set entries and
                     // long single lines should not reserve thousands of unused slots.
@@ -836,10 +877,12 @@ public sealed class FileUtil : IFileUtil
 
                 firstBlock = false;
                 pending = end - start;
-                if (pending == buffer.Length)
+                // A partial UTF-8 scalar can contribute one extra character on the next read.
+                int needed = reader is null ? blockSize + 1 : 1;
+                if (buffer.Length - pending < needed)
                 {
-                    char[] larger = ArrayPool<char>.Shared.Rent(checked(pending + 1));
-                    buffer.CopyTo(larger, 0);
+                    char[] larger = ArrayPool<char>.Shared.Rent(checked(pending + needed));
+                    buffer.AsSpan(start, pending).CopyTo(larger);
                     ArrayPool<char>.Shared.Return(buffer);
                     buffer = larger;
                 }
@@ -851,11 +894,14 @@ public sealed class FileUtil : IFileUtil
         }
         finally
         {
+            reader?.Dispose();
+            ArrayPool<byte>.Shared.Return(bytes);
             ArrayPool<char>.Shared.Return(buffer);
         }
     }
 
-    private static void AddLine(ReadOnlySpan<char> line, List<string>? lines, HashSet<string>? set, bool trim, bool ignoreEmpty)
+    private static void AddLine(ReadOnlySpan<char> line, List<string>? lines, HashSet<string>? set,
+        HashSet<string>.AlternateLookup<ReadOnlySpan<char>> lookup, bool trim, bool ignoreEmpty)
     {
         if (lines is not null)
         {
@@ -868,10 +914,50 @@ public sealed class FileUtil : IFileUtil
         if (ignoreEmpty && line.IsEmpty)
             return;
 
-        if (set!.TryGetAlternateLookup(out HashSet<string>.AlternateLookup<ReadOnlySpan<char>> lookup))
+        if (lookup.Set is not null)
             lookup.Add(line);
         else
-            set.Add(line.ToString());
+            set!.Add(line.ToString());
+    }
+
+    // Check once per block for a run of identical complete lines. Include the terminator
+    // in the stride so a partially decoded line or CRLF at the boundary stays in the normal loop.
+    private static int AddRepeatedLines(ReadOnlySpan<char> block, List<string>? lines,
+        HashSet<string>.AlternateLookup<ReadOnlySpan<char>> lookup, bool trim, bool ignoreEmpty)
+    {
+        int end = block.IndexOfAny('\r', '\n');
+        if (end < 0)
+            return 0;
+
+        int stride = end + 1;
+        if (block[end] == '\r' && stride < block.Length && block[stride] == '\n')
+            stride++;
+
+        int copies = 1 + block[stride..].CommonPrefixLength(block) / stride;
+        if (copies < 3)
+            return 0;
+
+        int consumed = copies * stride;
+        if (block[consumed - 1] == '\r' && (consumed == block.Length || block[consumed] == '\n'))
+        {
+            consumed -= stride;
+            copies--;
+        }
+
+        if (lines is null)
+        {
+            AddLine(block[..end], null, lookup.Set, lookup, trim, ignoreEmpty);
+            return consumed;
+        }
+
+        string line = block[..end].ToString();
+        int start = lines.Count;
+        if (start == 0)
+            lines.EnsureCapacity((int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)copies));
+
+        CollectionsMarshal.SetCount(lines, checked(start + copies));
+        CollectionsMarshal.AsSpan(lines)[start..].Fill(line);
+        return consumed;
     }
 
     public ValueTask<DirectoryInfo> CreateDirectory(string path, CancellationToken ct = default) =>
@@ -993,24 +1079,6 @@ public sealed class FileUtil : IFileUtil
             Directory.CreateDirectory(dir);
 
         return new FileStream(path, _openWriteOptions);
-    }
-
-    private static (StreamReader Reader, long ByteLength) OpenTextReader(string path)
-    {
-        var stream = new FileStream(path, _sequentialAsyncReadOptions);
-
-        try
-        {
-            long length = stream.Length;
-            int size = (int)Math.Clamp(length, 128, _textBufferSize);
-            var reader = new StreamReader(stream, _utf8NoBom, detectEncodingFromByteOrderMarks: true, bufferSize: size, leaveOpen: false);
-            return (reader, length);
-        }
-        catch
-        {
-            stream.Dispose();
-            throw;
-        }
     }
 
     private static (FileStream Stream, long Length) OpenReadWithLength(string path)

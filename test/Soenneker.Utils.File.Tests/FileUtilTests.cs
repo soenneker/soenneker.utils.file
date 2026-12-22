@@ -35,6 +35,69 @@ public class FileUtilTests : HostedUnitTest
     }
 
     [Test]
+    [Arguments("\r")]
+    [Arguments("\n")]
+    [Arguments("\r\n")]
+    public async ValueTask Repeated_lines_preserve_terminators_across_blocks(string separator, CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string text = string.Concat(Enumerable.Repeat("foo" + separator, 8192)) + "\nfoo\r\nlast";
+            await System.IO.File.WriteAllTextAsync(path, text, cancellationToken);
+            List<string> lines = await _fileUtil.ReadAsLines(path, cancellationToken: cancellationToken);
+            lines.Should().Equal(System.IO.File.ReadAllLines(path));
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
+    public async ValueTask Unicode_preambles_and_repeated_lines_preserve_content(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            foreach (System.Text.Encoding encoding in new[] {System.Text.Encoding.UTF8, System.Text.Encoding.Unicode, System.Text.Encoding.BigEndianUnicode, System.Text.Encoding.UTF32})
+            {
+                const string text = "\u03b1\r\n\u03b1\n\r\n\u03b2";
+                await System.IO.File.WriteAllTextAsync(path, text, encoding, cancellationToken);
+                List<string> lines = await _fileUtil.ReadAsLines(path, cancellationToken: cancellationToken);
+                lines.Should().Equal("\u03b1", "\u03b1", "", "\u03b2");
+                HashSet<string> set = await _fileUtil.ReadToHashSet(path, ignoreEmpty: false, cancellationToken: cancellationToken);
+                set.SetEquals(["\u03b1", "", "\u03b2"]).Should().BeTrue();
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
+    public async ValueTask Reads_split_utf8_and_incomplete_final_scalars(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            string first = new string('a', 16383) + "\U0001F600";
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(first + "\r\n  next  \nend");
+            await System.IO.File.WriteAllBytesAsync(path, [..bytes, 0xE2, 0x82], cancellationToken);
+
+            List<string> lines = await _fileUtil.ReadAsLines(path, cancellationToken: cancellationToken);
+            lines.Should().Equal(first, "  next  ", "end\uFFFD");
+            HashSet<string> set = await _fileUtil.ReadToHashSet(path, cancellationToken: cancellationToken);
+            set.SetEquals([first, "next", "end\uFFFD"]).Should().BeTrue();
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
     public async ValueTask BlockBoundariesPreserveCrLfAndLongLines(CancellationToken cancellationToken)
     {
         string path = System.IO.Path.GetTempFileName();
